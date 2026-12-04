@@ -9,6 +9,7 @@ import selectors
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -812,3 +813,98 @@ def test_mcp_managed_codex_waiter_outlives_launcher_and_delivers(
         assert run["exit_kind"] == "normal"
         assert run["detail"] == "token inactive"
         channel.close()
+
+
+def test_the_conversation_that_already_receives_runs_the_waiter_again_and_it_ends_at_once(tmp_path):
+    """Joining again in the conversation that receives gives the command again. It ends at once
+    and the running waiter goes on, as it also does after a start from another conversation
+    that could not deliver."""
+    db = tmp_path / "channel.sqlite3"
+    env, log, _ = _fake_agentapi(tmp_path / "bin")
+    store = Store(db)
+    sender = store.participant("room", "sender")
+    receiver = store.participant("room", "receiver")
+    token = "session-token"
+    _active(store, receiver, token)
+    process = subprocess.Popen(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: store.last_waiter(receiver["id"], token))
+        again = subprocess.run(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                               env=env, capture_output=True, text=True, timeout=10)
+        assert again.returncode == 0
+        assert "This conversation already receives the room's messages" in again.stdout
+        outside = {key: value for key, value in env.items() if key != "ANTIGRAVITY_AGENTAPI_EXE"}
+        refused = subprocess.run(_waiter_command(db, token) + ["--antigravity", "conversation-8"],
+                                 env=outside, capture_output=True, text=True, timeout=10)
+        assert refused.returncode != 0
+        assert "ANTIGRAVITY_AGENTAPI_EXE is not set" in refused.stderr
+        send_one(store, sender["id"], receiver["name"], "hello")
+        wait_for(lambda: store.pending(receiver["id"]) is None)
+        assert [call[3] for call in _agentapi_calls(log)] == ["conversation-7"]
+        assert process.poll() is None
+    finally:
+        _stop_waiter(process, store, token)
+        store.close()
+
+
+def test_the_conversation_that_runs_the_waiter_last_receives(tmp_path):
+    """Antigravity keeps one MCP connection for every conversation its agent opens. A waiter
+    started in another conversation takes delivery over: the running one ends between
+    messages and says so on stdout, and a message it could not deliver stays unacknowledged
+    until the new one delivers it."""
+    db = tmp_path / "channel.sqlite3"
+    old_env, old_log, refusal = _fake_agentapi(tmp_path / "old")
+    new_env, new_log, _ = _fake_agentapi(tmp_path / "new")
+    refusal.touch()
+    store = Store(db)
+    sender = store.participant("room", "sender")
+    receiver = store.participant("room", "receiver")
+    send_one(store, sender["id"], receiver["name"], "hello")
+    token = "session-token"
+    _active(store, receiver, token)
+    old = subprocess.Popen(_waiter_command(db, token) + ["--antigravity", "conversation-old"],
+                           env=old_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    new = None
+    try:
+        wait_for(lambda: _agentapi_calls(old_log))
+        new = subprocess.Popen(_waiter_command(db, token) + ["--antigravity", "conversation-new"],
+                               env=new_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert old.wait(timeout=15) == 0
+        assert old.stdout.read().strip() == waiter.MOVED
+        wait_for(lambda: store.pending(receiver["id"]) is None, timeout=10)
+        assert [call[3] for call in _agentapi_calls(new_log)] == ["conversation-new"]
+        assert {call[3] for call in _agentapi_calls(old_log)} == {"conversation-old"}
+        run = store.last_waiter(receiver["id"], token)
+        assert run["pid"] == new.pid and run["ended_at"] is None
+        assert new.poll() is None
+    finally:
+        for process in (new, old):
+            if process is not None:
+                _stop_waiter(process, store, token)
+        store.close()
+
+
+def test_a_waiter_waiting_for_the_lock_gives_way_to_a_later_conversation(tmp_path, monkeypatch):
+    db = tmp_path / "channel.sqlite3"
+    monkeypatch.setenv("ANTIGRAVITY_AGENTAPI_EXE", "agy")
+    target = waiter.target_path(db, "token")
+    held = waiter.lock(waiter.lock_path(db, "token"), owner="token")
+    outcome = []
+
+    def take_over():
+        try:
+            outcome.append(waiter.take_over(db, "token", "conversation-b"))
+        except waiter.Moved:
+            outcome.append("moved")
+
+    thread = threading.Thread(target=take_over)
+    thread.start()
+    try:
+        wait_for(lambda: waiter._target(target) == "conversation-b")
+        waiter._set_target(target, "conversation-c")
+        thread.join(timeout=5)
+        assert outcome == ["moved"]
+    finally:
+        held.close()
+        thread.join(timeout=5)

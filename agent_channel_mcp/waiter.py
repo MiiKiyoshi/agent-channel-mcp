@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -41,6 +42,14 @@ ANTIGRAVITY_RETRY_PAUSE_SECONDS = 5
 # One command argument holds at most 128 KiB, and a character takes up to four bytes in
 # UTF-8, so a longer message goes to Antigravity as parts of at most this many characters.
 ANTIGRAVITY_PART_CHARS = 30000
+# A waiter hands delivery to another conversation between messages, and one hung part holds
+# it for a send timeout, so a lock still held after twice that is not being handed over.
+ANTIGRAVITY_HANDOVER_SECONDS = 2 * ANTIGRAVITY_SEND_TIMEOUT_SECONDS
+# Said on stdout by a waiter whose conversation no longer receives, the one place its agent
+# reads when the task ends.
+MOVED = ("Delivery moved to another conversation of this agent, which ran the waiter after this "
+         "one. This conversation no longer receives the room's messages; do not start the waiter "
+         "here again unless the user asks.")
 
 
 class DeliveryUncertain(Exception):
@@ -53,6 +62,10 @@ class DeliveryNotOwned(Exception):
 
 class AntigravityRefused(Exception):
     """agentapi did not take a part of the message."""
+
+
+class Moved(Exception):
+    """Another conversation of the same connection asked for delivery after this one."""
 
 
 class WaiterSignal(Exception):
@@ -92,6 +105,86 @@ def lock(path: Path, owner: str):
 
 def lock_path(db: Path, token: str) -> Path:
     return db.with_name(f"{db.name}.{token}.wait.lock")
+
+
+def target_path(db: Path, token: str) -> Path:
+    """The file that names the Antigravity conversation the connection's messages go to."""
+    return db.with_name(f"{db.name}.{token}.wait.to")
+
+
+def _target(path: Path) -> str | None:
+    try:
+        with _open_lock_file(path, os.O_RDWR) as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def _set_target(path: Path, conversation: str) -> None:
+    # Replaced whole, so that a waiter reading it never sees it half written.
+    fd, temporary = tempfile.mkstemp(prefix=f"{path.name}.", dir=path.parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        file.write(conversation)
+    os.replace(temporary, path)
+
+
+def _antigravity_agentapi(conversation: str) -> str:
+    if not conversation.strip():
+        raise ValueError("Antigravity conversation ID must not be blank")
+    # Antigravity gives every command its agent runs the executable that carries agentapi,
+    # and the address of the session that hosts the conversation, so only a waiter that
+    # agent started can reach it.
+    agentapi = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+    if not agentapi:
+        raise ValueError("ANTIGRAVITY_AGENTAPI_EXE is not set: the waiter must be "
+                         "started by the Antigravity agent it delivers to")
+    return agentapi
+
+
+def take_over(db: Path, token: str, conversation: str):
+    """The lock of the connection's waiter, for one that delivers to `conversation`, or None
+    when the running waiter already delivers there. Antigravity keeps one MCP connection for
+    every conversation its agent opens, and the server cannot tell which one calls, so the
+    conversation that ran the waiter last receives: it is named in the target file, which a
+    running waiter for another conversation reads between messages and ends on. Raises Moved
+    when a later conversation is named while this one waits."""
+    path, target = lock_path(db, token), target_path(db, token)
+    handle = _open_lock_file(path, os.O_RDWR | os.O_CREAT)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if _target(target) == conversation:
+                handle.close()
+                return None
+            # A start that could not deliver leaves the running waiter where it is.
+            _antigravity_agentapi(conversation)
+            _set_target(target, conversation)
+            deadline = time.monotonic() + ANTIGRAVITY_HANDOVER_SECONDS
+            while True:
+                time.sleep(0.2)
+                if _target(target) != conversation:
+                    raise Moved()
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        raise ValueError(
+                            f"Already running: {path.name} was not handed over within "
+                            f"{ANTIGRAVITY_HANDOVER_SECONDS:g} s") from None
+            if _target(target) != conversation:
+                raise Moved()
+        else:
+            _set_target(target, conversation)
+        handle.seek(0)
+        handle.truncate()
+        handle.write(token)
+        handle.flush()
+        return handle
+    except BaseException:
+        handle.close()
+        raise
 
 
 def render_message(message: dict) -> str:
@@ -246,7 +339,21 @@ def run(db: Path, token: str, codex_thread: str | None = None,
     stop = threading.Event() if stop is None else stop
     store = Store(db)
     try:
-        with lock(lock_path(store.path, token), owner=token):
+        if antigravity_conversation is None:
+            held = lock(lock_path(store.path, token), owner=token)
+        else:
+            try:
+                held = take_over(store.path, token, antigravity_conversation)
+            except Moved:
+                print(MOVED, flush=True)
+                return 0
+            if held is None:
+                print("This conversation already receives the room's messages; the waiter "
+                      "delivering to it goes on.", flush=True)
+                return 0
+            target = target_path(store.path, token)
+        moved = False
+        with held:
             # A replacement after an abrupt exit closes the rows the old process left open.
             for participant_id in store.token_participants(token):
                 store.waiter_started(participant_id, token, os.getpid())
@@ -271,18 +378,13 @@ def run(db: Path, token: str, codex_thread: str | None = None,
                     if shutil.which(CODEX_COMMAND[0]) is None:
                         raise ValueError(f"{CODEX_COMMAND[0]} must be on PATH")
                 if antigravity_conversation is not None:
-                    if not antigravity_conversation.strip():
-                        raise ValueError("Antigravity conversation ID must not be blank")
-                    # Antigravity gives every command its agent runs the executable that
-                    # carries agentapi, and the address of the session that hosts the
-                    # conversation, so only a waiter that agent started can reach it.
-                    agentapi = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
-                    if not agentapi:
-                        raise ValueError("ANTIGRAVITY_AGENTAPI_EXE is not set: the waiter must be "
-                                         "started by the Antigravity agent it delivers to")
+                    agentapi = _antigravity_agentapi(antigravity_conversation)
                 while not stop.is_set():
                     try:
                         if not store.token_active(token):
+                            break
+                        if antigravity_conversation is not None and _target(target) != antigravity_conversation:
+                            moved = True
                             break
                         for participant_id in store.token_participants(token, without_run=True):
                             store.waiter_started(participant_id, token, os.getpid())
@@ -401,7 +503,10 @@ def run(db: Path, token: str, codex_thread: str | None = None,
                 raise
             else:
                 why = "stopped by the server" if stop.is_set() else "token inactive"
-                if not stop.is_set():
+                if moved:
+                    why = "delivery moved to another conversation"
+                    print(MOVED, flush=True)
+                elif not stop.is_set():
                     # A re-arm runs this same command without join, and once the connection
                     # behind it has closed the command can only end. Said on stdout, the one
                     # place the agent reads, it joins again rather than believing a waiter runs.

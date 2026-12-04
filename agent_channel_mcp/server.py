@@ -266,7 +266,11 @@ class Channel:
 
     def _waiting(self, room: str, client_name: str) -> dict:
         state, detail = self._waiter_state()
-        if state == "active":
+        name = client_name.casefold()
+        # Antigravity keeps one MCP connection for every conversation its agent opens, and
+        # nothing in a call says which one calls, so a running waiter may deliver to another
+        # conversation. Only the command, run in the calling one, can tell.
+        if state == "active" and "antigravity" not in name:
             result = {"waiter": "active"}
             if detail is not None:
                 result["waiter_detail"] = detail
@@ -282,7 +286,6 @@ class Channel:
                 self.script = Path(file.name)
             self.script.chmod(0o700)
         command = "sh " + shlex.quote(str(self.script))
-        name = client_name.casefold()
         if "claude" in name and plugin_monitor.hand_over(command):
             return {
                 "waiter": "plugin",
@@ -315,9 +318,16 @@ class Channel:
             # The waiter hands each message to agentapi with the variables Antigravity
             # gives the commands its agent runs, so the agent itself starts it.
             command += ' --antigravity "${ANTIGRAVITY_CONVERSATION_ID:?ANTIGRAVITY_CONVERSATION_ID is required}"'
-            how = ("Run command with run_command(BypassSandbox=true, WaitMsBeforeAsync=1000) so that it "
-                   "keeps running as a background task, then end the turn. Each message then arrives "
-                   "in this conversation by itself; do not poll or read the task's output.")
+            how = ("Run command with run_command(BypassSandbox=true, WaitMsBeforeAsync=1000), then end "
+                   "the turn. It ends at once when this conversation already receives the messages; "
+                   "otherwise it moves delivery to this conversation and keeps running as a background "
+                   "task. Each message then arrives in this conversation by itself; do not poll or "
+                   "read the task's output.")
+            if state == "active":
+                # The waiter runs for this connection, and the server cannot confirm that it
+                # delivers to the calling conversation.
+                return {"waiter": "unconfirmed", "command": command, "how": how,
+                        **({"waiter_detail": detail} if detail is not None else {})}
         else:
             how = ("Run command and read stdout. Keep the turn active unless your client "
                    "supports waking on output.")
@@ -470,7 +480,7 @@ def create_server(channel: Channel) -> FastMCP:
     mcp = FastMCP("agent-channel-mcp", instructions=
     "Use only across different session systems. Use native communication within one system. "
     "On each new MCP connection or restart, rejoin rooms needed for your work. "
-    "If waiter=offline and any joined room needs messages, follow how. "
+    "If join returns how and any joined room needs messages, follow it. "
     "Keep one waiter for those rooms and stop it when none needs messages. "
     "Do not poll or duplicate waiters. "
     "If you were invited, contact the participant named in the invitation first and exchange the context "
@@ -486,8 +496,8 @@ def create_server(channel: Channel) -> FastMCP:
         """Join or create a room; call again to add rooms. Create one only when asked, with a descriptive
         name. Name yourself short, distinct, no whitespace, for this room only.
         After creating, end your reply with the whole invitation as copyable text: purpose, whom to
-        contact first, join(room="...", name="<peer>"), "Follow how if offline; if active, do nothing."
-        No work detail. Do not start the invited session. command/how only while waiter is offline.
+        contact first, join(room="...", name="<peer>"), "Follow how if join returns one."
+        No work detail. Do not start the invited session. command/how only when a waiter may need starting.
         Same room/name takes ownership. policy sets rules."""
         return channel.join(room, name, ctx.session.client_params.clientInfo.name, policy)
 

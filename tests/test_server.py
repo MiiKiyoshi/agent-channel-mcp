@@ -135,6 +135,14 @@ def test_join_returns_waiter_command_and_old_token_is_invalidated(tmp_path):
             ' --antigravity "${ANTIGRAVITY_CONVERSATION_ID:?ANTIGRAVITY_CONVERSATION_ID is required}"')
         assert "run_command(BypassSandbox=true, WaitMsBeforeAsync=1000)" in antigravity_wait["how"]
         assert "arrives in this conversation by itself" in antigravity_wait["how"]
+        # One Antigravity connection serves every conversation its agent opens, and a running
+        # waiter may deliver to another one: the command, run in the caller, finds out.
+        antigravity.store.waiter_started(antigravity_wait["participant"]["id"], antigravity.token, 12345)
+        again = antigravity.join("room", "agy", "antigravity-client")
+        assert again["waiter"] == "unconfirmed"
+        assert again["command"] == antigravity_wait["command"]
+        assert "ends at once when this conversation already receives the messages" in again["how"]
+        assert "moves delivery to this conversation" in again["how"]
         antigravity.close()
         other = Channel(tmp_path / "other-db")
         assert "Keep the turn active" in other.join("room", "other")["how"]
@@ -301,9 +309,10 @@ def test_instructions_lead_from_join_to_waiter_command(tmp_path):
         # A room just created holds no one to receive a message.
         assert "A room's creator sends nothing before that contact" in instructions
         assert "Do not start the invited session" in join
-        assert "command/how only while waiter is offline" in join
+        assert "command/how only when a waiter may need starting" in join
+        assert '"Follow how if join returns one."' in join
         assert len(join) <= 500
-        assert "If waiter=offline and any joined room needs messages, follow how" in instructions
+        assert "If join returns how and any joined room needs messages, follow it" in instructions
         assert "Do not poll or duplicate waiters" in instructions
         assert "Do not poll" in instructions
         # The invited side contacts the named participant, and joining grants nothing by itself.
@@ -346,7 +355,7 @@ def test_two_stdio_clients_and_generated_waiter(tmp_path):
         async with stdio_client(params) as (ar, aw), stdio_client(params) as (br, bw):
             async with ClientSession(ar, aw, client_info=Implementation(name="claude-code", version="test")) as a, \
                     ClientSession(br, bw, client_info=Implementation(name="codex", version="test")) as b:
-                assert "If waiter=offline and any joined room needs messages, follow how" in (await a.initialize()).instructions
+                assert "If join returns how and any joined room needs messages, follow it" in (await a.initialize()).instructions
                 await b.initialize()
                 assert {tool.name for tool in (await a.list_tools()).tools} == {
                     "join", "send", "rename", "leave",
