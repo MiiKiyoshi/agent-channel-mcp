@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import selectors
@@ -12,6 +13,7 @@ import time
 
 import pytest
 
+from agent_channel_mcp import waiter
 from agent_channel_mcp.store import PRESENCE_LEASE_SECONDS, Store
 from agent_channel_mcp.server import Channel
 from agent_channel_mcp.waiter import PART_CHARS, PART_PAUSE_SECONDS, render_codex, render_message, render_parts
@@ -406,6 +408,114 @@ def test_waiter_codex_queue_acks_and_preserves_message_text(tmp_path):
         assert message_id > 0
     finally:
         _stop_waiter(process, store, token)
+        store.close()
+
+
+def _fake_agentapi(directory: Path) -> tuple[dict, Path, Path]:
+    """An Antigravity executable whose agentapi writes each call's arguments to a log and,
+    while the refusal file exists, answers as one that cannot reach its session."""
+    directory.mkdir()
+    log, refusal = directory / "calls.jsonl", directory / "refuse"
+    executable = directory / "agy"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"with open({str(log)!r}, 'a', encoding='utf-8') as file:\n"
+        "    file.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        f"if os.path.exists({str(refusal)!r}):\n"
+        "    print(json.dumps({'response': {}, 'error': 'connection refused'}))\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'response': {}}))\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    return {**os.environ, "ANTIGRAVITY_AGENTAPI_EXE": str(executable)}, log, refusal
+
+
+def _agentapi_calls(log: Path) -> list[list[str]]:
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+
+
+def test_waiter_hands_a_message_to_the_antigravity_conversation_and_acks(tmp_path):
+    """An Antigravity agent reads nothing a background command prints until it looks, so the
+    waiter it started puts each message in its conversation through agentapi, with the note
+    on how a reply reaches the room, and acknowledges it only once agentapi took it."""
+    db = tmp_path / "channel.sqlite3"
+    env, log, _ = _fake_agentapi(tmp_path / "bin")
+    store = Store(db)
+    sender = store.participant("room", "sender")
+    receiver = store.participant("room", "receiver")
+    text = "-$(touch " + str(tmp_path / "pwned") + ") ' \" café ☕"
+    message_id = send_one(store, sender["id"], receiver["name"], text)
+    token = "session-token"
+    _active(store, receiver, token)
+    process = subprocess.Popen(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: store.pending(receiver["id"]) is None)
+        assert _agentapi_calls(log) == [["agentapi", "send-message", "--", "conversation-7", render_codex(
+            {"id": message_id, "room": "room", "sender": "sender", "text": text})]]
+        assert not (tmp_path / "pwned").exists()
+    finally:
+        _stop_waiter(process, store, token)
+        store.close()
+
+
+def test_waiter_keeps_a_message_agentapi_refused_and_sends_it_again(tmp_path):
+    db = tmp_path / "channel.sqlite3"
+    env, log, refusal = _fake_agentapi(tmp_path / "bin")
+    refusal.touch()
+    store = Store(db)
+    sender = store.participant("room", "sender")
+    receiver = store.participant("room", "receiver")
+    message_id = send_one(store, sender["id"], receiver["name"], "hello")
+    token = "session-token"
+    _active(store, receiver, token)
+    process = subprocess.Popen(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                               env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_for(lambda: store.last_waiter(receiver["id"], token)
+                 and store.last_waiter(receiver["id"], token)["last_error"])
+        assert store.last_waiter(receiver["id"], token)["last_error"] == (
+            'antigravity agentapi exit status 1: {"response": {}, "error": "connection refused"} '
+            f"for message {message_id}")
+        assert store.pending(receiver["id"])["id"] == message_id
+        refusal.unlink()                                   # the session is reachable again
+        wait_for(lambda: store.pending(receiver["id"]) is None, timeout=10)
+        assert len(_agentapi_calls(log)) == 2
+    finally:
+        _stop_waiter(process, store, token)
+        store.close()
+
+
+def test_a_message_too_long_for_one_argument_goes_to_antigravity_as_parts(tmp_path, monkeypatch):
+    env, log, _ = _fake_agentapi(tmp_path / "bin")
+    monkeypatch.setattr(waiter, "ANTIGRAVITY_PART_CHARS", 300)
+    message = {"id": 42, "room": "room", "sender": "claude", "text": "\n".join(["x" * 120] * 6)}
+    waiter.deliver_to_antigravity(env["ANTIGRAVITY_AGENTAPI_EXE"], "conversation-7", message)
+    parts = [call[-1] for call in _agentapi_calls(log)]
+    assert len(parts) > 1 and all(len(part) <= 300 for part in parts)
+    assert parts[0].startswith(f"42 room claude 1/{len(parts)}\n")
+    assert parts[-1].endswith(waiter.reply_note(message))
+
+
+def test_an_antigravity_waiter_started_outside_antigravity_ends_with_why(tmp_path):
+    db = tmp_path / "channel.sqlite3"
+    store = Store(db)
+    receiver = store.participant("room", "receiver")
+    token = "session-token"
+    _active(store, receiver, token)
+    env = {key: value for key, value in os.environ.items() if key != "ANTIGRAVITY_AGENTAPI_EXE"}
+    ended = subprocess.run(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                           env=env, capture_output=True, text=True, timeout=10)
+    try:
+        assert ended.returncode != 0
+        assert store.last_waiter(receiver["id"], token)["detail"] == (
+            "ValueError: ANTIGRAVITY_AGENTAPI_EXE is not set: the waiter must be started by the "
+            "Antigravity agent it delivers to")
+    finally:
         store.close()
 
 

@@ -9,6 +9,7 @@ import shutil
 import signal
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +35,12 @@ CODEX_LOCK_TIMEOUT_SECONDS = 60
 # message or of back-to-back messages, come closer than this.
 PART_CHARS = 2500
 PART_PAUSE_SECONDS = 0.5
+# An agentapi call that hangs is cut off after this long; the message stays unacknowledged.
+ANTIGRAVITY_SEND_TIMEOUT_SECONDS = 60
+ANTIGRAVITY_RETRY_PAUSE_SECONDS = 5
+# One command argument holds at most 128 KiB, and a character takes up to four bytes in
+# UTF-8, so a longer message goes to Antigravity as parts of at most this many characters.
+ANTIGRAVITY_PART_CHARS = 30000
 
 
 class DeliveryUncertain(Exception):
@@ -42,6 +49,10 @@ class DeliveryUncertain(Exception):
 
 class DeliveryNotOwned(Exception):
     """The recipient was taken over by another connection since the message was read."""
+
+
+class AntigravityRefused(Exception):
+    """agentapi did not take a part of the message."""
 
 
 class WaiterSignal(Exception):
@@ -106,20 +117,24 @@ def render_message(message: dict) -> str:
     return "\n".join(output)
 
 
+def reply_note(message: dict) -> str:
+    """What the server adds after the sender's text where a message sits in the agent's own
+    turn, marked as its own and built from the delivery: how a reply reaches the room. Only
+    send does, and an answer in the final message does not."""
+    return (f"[agent-channel] If a reply is needed, call send with room={json.dumps(message['room'])} "
+            f"and to={json.dumps(message['sender'])}. An answer in your own chat is not sent to this room.")
+
+
 def render_codex(message: dict) -> str:
-    """A message as it is queued on a Codex thread, where it sits in the user's turn. After
-    the sender's text the server adds, marked as its own and built from the delivery, how a
-    reply reaches the room: only send does, and an answer in the final message does not."""
-    return (f"{render_message(message)}\n\n[agent-channel] If a reply is needed, call send with "
-            f"room={json.dumps(message['room'])} and to={json.dumps(message['sender'])}. "
-            "An answer in your own chat is not sent to this room.")
+    """A message as it is queued on a Codex thread, where it sits in the user's turn."""
+    return f"{render_message(message)}\n\n{reply_note(message)}"
 
 
-def render_parts(message: dict) -> list[str]:
-    """The rendered message as parts of at most PART_CHARS characters, split between
+def render_parts(message: dict, limit: int = PART_CHARS) -> list[str]:
+    """The rendered message as parts of at most `limit` characters, split between
     lines. More than one part are headed `id room sender k/n`."""
     header, *body = render_message(message).split("\n")
-    room = PART_CHARS - len(header) - 12        # the header and its " k/n" suffix
+    room = limit - len(header) - 12             # the header and its " k/n" suffix
     parts: list[list[str]] = [[]]
     size = 0
     for line in body:
@@ -202,8 +217,30 @@ def deliver_to_codex(store: Store, sink: CodexSink, thread_id: str, message: dic
         handle.close()
 
 
+def deliver_to_antigravity(executable: str, conversation: str, message: dict) -> None:
+    """Put one message in an Antigravity conversation with `agentapi send-message`. An idle
+    conversation starts a turn with it, and a busy one takes it into the turn it is in.
+    Raises AntigravityRefused when a part is not taken, leaving the message unacknowledged;
+    the next attempt sends every part again, and the agent deduplicates by id and part."""
+    noted = {**message, "text": f"{message['text']}\n\n{reply_note(message)}"}
+    for part in render_parts(noted, ANTIGRAVITY_PART_CHARS):
+        try:
+            sent = subprocess.run(
+                [executable, "agentapi", "send-message", "--", conversation, part],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=ANTIGRAVITY_SEND_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            raise AntigravityRefused(f"timed out after {ANTIGRAVITY_SEND_TIMEOUT_SECONDS:g} s") from None
+        except OSError as error:
+            raise AntigravityRefused(str(error)) from None
+        if sent.returncode != 0:
+            said = " ".join((sent.stderr + " " + sent.stdout).split())
+            raise AntigravityRefused(f"exit status {sent.returncode}: {said}")
+
+
 def run(db: Path, token: str, codex_thread: str | None = None,
-        stop: threading.Event | None = None) -> int:
+        stop: threading.Event | None = None, antigravity_conversation: str | None = None) -> int:
     """Serve every room the connection identified by `token` has joined, until the
     token is inactive or `stop` is set (the server closing over a waiter it runs)."""
     stop = threading.Event() if stop is None else stop
@@ -233,6 +270,16 @@ def run(db: Path, token: str, codex_thread: str | None = None,
                         raise ValueError("Codex thread ID must not be blank")
                     if shutil.which(CODEX_COMMAND[0]) is None:
                         raise ValueError(f"{CODEX_COMMAND[0]} must be on PATH")
+                if antigravity_conversation is not None:
+                    if not antigravity_conversation.strip():
+                        raise ValueError("Antigravity conversation ID must not be blank")
+                    # Antigravity gives every command its agent runs the executable that
+                    # carries agentapi, and the address of the session that hosts the
+                    # conversation, so only a waiter that agent started can reach it.
+                    agentapi = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE")
+                    if not agentapi:
+                        raise ValueError("ANTIGRAVITY_AGENTAPI_EXE is not set: the waiter must be "
+                                         "started by the Antigravity agent it delivers to")
                 while not stop.is_set():
                     try:
                         if not store.token_active(token):
@@ -249,7 +296,23 @@ def run(db: Path, token: str, codex_thread: str | None = None,
                         if message is None:
                             stop.wait(0.5)
                             continue
-                        if codex_thread is None:
+                        if antigravity_conversation is not None:
+                            try:
+                                deliver_to_antigravity(agentapi, antigravity_conversation, message)
+                            except AntigravityRefused as error:
+                                detail = f"antigravity agentapi {error} for message {message['id']}"
+                                record(detail)
+                                if detail != reported_error:
+                                    print(
+                                        f"Delivery failed for message {message['id']} ({error}); "
+                                        f"retrying in {ANTIGRAVITY_RETRY_PAUSE_SECONDS} seconds",
+                                        file=sys.stderr,
+                                        flush=True,
+                                    )
+                                    reported_error = detail
+                                stop.wait(ANTIGRAVITY_RETRY_PAUSE_SECONDS)
+                                continue
+                        elif codex_thread is None:
                             # Every print keeps its distance from the one before, a part
                             # of this message or the last part of the previous one.
                             for part in render_parts(message):
@@ -419,7 +482,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--token", required=True)
-    parser.add_argument("--codex", metavar="THREAD")
+    sink = parser.add_mutually_exclusive_group()
+    sink.add_argument("--codex", metavar="THREAD")
+    sink.add_argument("--antigravity", metavar="CONVERSATION")
     parser.add_argument("--register", action="store_true")
     args = parser.parse_args()
     if args.register:
@@ -433,7 +498,8 @@ def main() -> None:
         handled.append(signal.SIGHUP)
     previous = {signum: signal.signal(signum, stop) for signum in handled}
     try:
-        raise SystemExit(run(args.db, args.token, args.codex))
+        raise SystemExit(run(args.db, args.token, args.codex,
+                             antigravity_conversation=args.antigravity))
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)

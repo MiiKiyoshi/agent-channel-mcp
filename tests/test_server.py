@@ -129,6 +129,13 @@ def test_join_returns_waiter_command_and_old_token_is_invalidated(tmp_path):
         assert 'sandbox_permissions="require_escalated"' in codex_wait["how"]
         assert 'justification="Allow the channel waiter' in codex_wait["how"]
         codex.close()
+        antigravity = Channel(tmp_path / "antigravity-db")
+        antigravity_wait = antigravity.join("room", "agy", "antigravity-client")
+        assert antigravity_wait["command"].endswith(
+            ' --antigravity "${ANTIGRAVITY_CONVERSATION_ID:?ANTIGRAVITY_CONVERSATION_ID is required}"')
+        assert "run_command(BypassSandbox=true, WaitMsBeforeAsync=1000)" in antigravity_wait["how"]
+        assert "arrives in this conversation by itself" in antigravity_wait["how"]
+        antigravity.close()
         other = Channel(tmp_path / "other-db")
         assert "Keep the turn active" in other.join("room", "other")["how"]
         other.close()

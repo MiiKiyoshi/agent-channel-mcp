@@ -311,6 +311,13 @@ class Channel:
                    'justification="Allow the channel waiter to deliver messages to this Codex thread?"), '
                    'then end the turn. It returns after the MCP-managed waiter is active. '
                    'Each message then arrives as a queued user message; do not poll.')
+        elif "antigravity" in name:
+            # The waiter hands each message to agentapi with the variables Antigravity
+            # gives the commands its agent runs, so the agent itself starts it.
+            command += ' --antigravity "${ANTIGRAVITY_CONVERSATION_ID:?ANTIGRAVITY_CONVERSATION_ID is required}"'
+            how = ("Run command with run_command(BypassSandbox=true, WaitMsBeforeAsync=1000) so that it "
+                   "keeps running as a background task, then end the turn. Each message then arrives "
+                   "in this conversation by itself; do not poll or read the task's output.")
         else:
             how = ("Run command and read stdout. Keep the turn active unless your client "
                    "supports waking on output.")

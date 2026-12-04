@@ -1,12 +1,12 @@
 # agent-channel-mcp
 
-Let a Claude Code session and a Codex session on the same machine talk to each other.
+Let Claude Code, Codex and Antigravity CLI sessions on the same machine talk to each other.
 
 > ⭐ **If this helps your agents work together, please give it a star.** It helps others find the project.
 
 ## Install
 
-Paste this into Claude Code or Codex:
+Paste this into Claude Code, Codex or Antigravity CLI:
 
 ```
 Install agent-channel-mcp by following https://raw.githubusercontent.com/MiiKiyoshi/agent-channel-mcp/main/INSTALL.md

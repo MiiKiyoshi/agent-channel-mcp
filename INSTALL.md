@@ -10,11 +10,12 @@ install after the user agrees. On a machine that already has it, the same steps 
   (https://docs.astral.sh/uv/). Do not install it. uv provides Python 3.10 or newer itself.
 - Install directory: `$HOME/.local/opt/agent-channel-mcp`, unless the user named another.
   Note whether it already holds a checkout.
-- Agents: `command -v claude` and `command -v codex`. Register with each one found. Two agents
-  can talk only when both have it, on this machine and user account.
-- Existing registration: `claude mcp get agent-channel`, `codex mcp get agent-channel`. Note a
-  directory that differs from the one below. `claude plugin list` shows whether the
-  `agent-channel` plugin is already installed, in which case its install below is skipped.
+- Agents: `command -v claude`, `command -v codex` and `command -v agy` (Antigravity CLI). Register
+  with each one found. Two agents can talk only when both have it, on this machine and user account.
+- Existing registration: `claude mcp get agent-channel`, `codex mcp get agent-channel`,
+  `agy mcp list`. Note a directory that differs from the one below. `claude plugin list`
+  shows whether the `agent-channel` plugin is already installed, in which case its install
+  below is skipped.
 
 ## 2. Confirm
 
@@ -35,6 +36,7 @@ Remove a registration the user agreed to replace (`claude mcp remove --scope use
 
     claude mcp add --scope user agent-channel -- uv run --directory "$DIR" --no-sync agent-channel-mcp
     codex mcp add agent-channel -- uv run --directory "$DIR" --no-sync agent-channel-mcp
+    agy mcp add agent-channel -- uv run --directory "$DIR" --no-sync agent-channel-mcp
 
 For Claude Code, also install the plugin from the checkout. Its monitor runs the waiter
 `join()` hands it for the rest of the session, so messages reach the agent with no watch to
