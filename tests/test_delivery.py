@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -519,6 +520,65 @@ def test_an_antigravity_waiter_started_outside_antigravity_ends_with_why(tmp_pat
     finally:
         store.close()
 
+
+
+@pytest.mark.skipif(not Path("/proc/self/exe").exists(), reason="Linux keeps a running program under /proc")
+def test_agentapi_runs_from_the_session_that_runs_an_executable_an_update_removed(tmp_path):
+    """An update of Antigravity removes the executable a running session was started from, and
+    the session still names it to the commands it runs. The waiter, a child of that session,
+    runs agentapi from the session's own program."""
+    (tmp_path / "bin").mkdir()
+    agy = tmp_path / "bin" / "agy"
+    shutil.copy("/bin/sh", agy)                  # a program that runs, standing in for agy
+    log = tmp_path / "calls"
+    # Run as `agy agentapi send-message -- ...`, the shell reads ./agentapi and logs its arguments.
+    (tmp_path / "agentapi").write_text(f'printf "%s\\n" "$@" >> {log}\n', encoding="utf-8")
+    message = {"id": 5, "room": "room", "sender": "author", "text": "hello"}
+    deliver = ("import json, os, sys; from agent_channel_mcp import waiter; "
+               "waiter.deliver_to_antigravity(os.environ['ANTIGRAVITY_AGENTAPI_EXE'], 'conversation-7', "
+               "json.loads(sys.argv[1]))")
+    # The session removes its own file, then runs the command that delivers, and waits for it.
+    session = subprocess.run(
+        [str(agy), "-c", 'rm "$ANTIGRAVITY_AGENTAPI_EXE"; "$PY" -c "$DELIVER" "$MESSAGE"; status=$?; exit $status'],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env={**os.environ, "ANTIGRAVITY_AGENTAPI_EXE": str(agy), "PY": sys.executable, "DELIVER": deliver,
+             "MESSAGE": json.dumps(message)})
+    assert session.returncode == 0, session.stderr
+    assert not agy.exists()
+    noted = {**message, "text": f"hello\n\n{waiter.reply_note(message)}"}
+    assert log.read_text(encoding="utf-8").split("\n", 3)[:3] == ["send-message", "--", "conversation-7"]
+    assert log.read_text(encoding="utf-8").split("\n", 3)[3] == render_parts(noted, waiter.ANTIGRAVITY_PART_CHARS)[0] + "\n"
+
+
+def test_an_antigravity_waiter_whose_executable_is_gone_ends_with_why(tmp_path):
+    """With the executable removed and no process left that runs it, no attempt can deliver:
+    the waiter ends with the reason instead of trying again, at its start or once it runs."""
+    db = tmp_path / "channel.sqlite3"
+    env, log, _ = _fake_agentapi(tmp_path / "bin")
+    store = Store(db)
+    sender = store.participant("room", "sender")
+    receiver = store.participant("room", "receiver")
+    token = "session-token"
+    _active(store, receiver, token)
+    gone = f"AntigravityGone: {env['ANTIGRAVITY_AGENTAPI_EXE']} is gone, as an update of Antigravity " \
+           "removes the executable a running session was started from, and no process of this " \
+           "waiter's runs it: restart Antigravity and join again"
+    try:
+        process = subprocess.Popen(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_for(lambda: store.last_waiter(receiver["id"], token))
+        Path(env["ANTIGRAVITY_AGENTAPI_EXE"]).unlink()            # an update while it runs
+        message_id = send_one(store, sender["id"], receiver["name"], "hello")
+        assert process.wait(timeout=15) != 0
+        assert store.last_waiter(receiver["id"], token)["detail"] == gone
+        assert store.pending(receiver["id"])["id"] == message_id
+        assert _agentapi_calls(log) == []
+        again = subprocess.run(_waiter_command(db, token) + ["--antigravity", "conversation-7"],
+                               env=env, capture_output=True, text=True, timeout=10)
+        assert again.returncode != 0
+        assert store.last_waiter(receiver["id"], token)["detail"] == gone
+    finally:
+        store.close()
 
 @pytest.mark.parametrize("body,expected", [
     ("a" * 499, "a" * 499),

@@ -64,6 +64,11 @@ class AntigravityRefused(Exception):
     """agentapi did not take a part of the message."""
 
 
+class AntigravityGone(Exception):
+    """The executable that carries agentapi is gone, and no running process of it is left to
+    run it from: only a new Antigravity session can deliver."""
+
+
 class Moved(Exception):
     """Another conversation of the same connection asked for delivery after this one."""
 
@@ -139,6 +144,40 @@ def _antigravity_agentapi(conversation: str) -> str:
         raise ValueError("ANTIGRAVITY_AGENTAPI_EXE is not set: the waiter must be "
                          "started by the Antigravity agent it delivers to")
     return agentapi
+
+
+def _running_image(executable: str) -> str | None:
+    """The program of the nearest parent process started from `executable`, as Linux keeps it
+    under /proc/<pid>/exe while that process runs, the file at the path removed or not. None
+    where no parent runs it, or where /proc does not say."""
+    pid = os.getppid()
+    while pid > 1:
+        try:
+            if os.readlink(f"/proc/{pid}/exe") in (executable, f"{executable} (deleted)"):
+                return f"/proc/{pid}/exe"
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as file:
+                # The name in parentheses may hold spaces; the parent follows the state after it.
+                pid = int(file.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+    return None
+
+
+def _agentapi_program(agentapi: str) -> str:
+    """The program to run agentapi with. An update of Antigravity replaces its executable and
+    removes the one a running session was started from, which that session still names in
+    ANTIGRAVITY_AGENTAPI_EXE. The session itself, a parent of this waiter, still runs it, so
+    the waiter runs agentapi from that process's program: the same one the session speaks to.
+    Raises AntigravityGone when the file is gone and no parent runs it."""
+    if not os.path.isabs(agentapi) or os.path.exists(agentapi):
+        return agentapi
+    running = _running_image(agentapi)
+    if running is None:
+        raise AntigravityGone(
+            f"{agentapi} is gone, as an update of Antigravity removes the executable a running "
+            "session was started from, and no process of this waiter's runs it: restart "
+            "Antigravity and join again")
+    return running
 
 
 def take_over(db: Path, token: str, conversation: str):
@@ -314,12 +353,14 @@ def deliver_to_antigravity(executable: str, conversation: str, message: dict) ->
     """Put one message in an Antigravity conversation with `agentapi send-message`. An idle
     conversation starts a turn with it, and a busy one takes it into the turn it is in.
     Raises AntigravityRefused when a part is not taken, leaving the message unacknowledged;
-    the next attempt sends every part again, and the agent deduplicates by id and part."""
+    the next attempt sends every part again, and the agent deduplicates by id and part.
+    Raises AntigravityGone when no attempt can deliver (_agentapi_program)."""
     noted = {**message, "text": f"{message['text']}\n\n{reply_note(message)}"}
+    program = _agentapi_program(executable)
     for part in render_parts(noted, ANTIGRAVITY_PART_CHARS):
         try:
             sent = subprocess.run(
-                [executable, "agentapi", "send-message", "--", conversation, part],
+                [program, "agentapi", "send-message", "--", conversation, part],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
                 timeout=ANTIGRAVITY_SEND_TIMEOUT_SECONDS,
             )
@@ -379,6 +420,7 @@ def run(db: Path, token: str, codex_thread: str | None = None,
                         raise ValueError(f"{CODEX_COMMAND[0]} must be on PATH")
                 if antigravity_conversation is not None:
                     agentapi = _antigravity_agentapi(antigravity_conversation)
+                    _agentapi_program(agentapi)
                 while not stop.is_set():
                     try:
                         if not store.token_active(token):
