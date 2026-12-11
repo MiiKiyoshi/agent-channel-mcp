@@ -95,9 +95,11 @@ def test_a_writer_holding_the_lock_longer_than_one_attempt_is_waited_out(tmp_pat
     store.close()
 
 
-def _commit_in_a_loop(db: Path, seconds: float, hold: float) -> subprocess.Popen:
+def _commit_in_a_loop(db: Path, seconds: float, hold: float, rest: float = 0.05) -> subprocess.Popen:
     """Another process committing as a heartbeat does, each commit keeping the write
-    lock for `hold` seconds, as a commit does while its fsync waits on a loaded disk."""
+    lock for `hold` seconds, as a commit does while its fsync waits on a loaded disk, and
+    the next one coming `rest` seconds after it. SQLite hands the lock to no one in turn,
+    so a process that took it again at once would keep it from every other one."""
     script = (
         "import sqlite3, sys, time\n"
         "c = sqlite3.connect(sys.argv[1], timeout=10)\n"
@@ -108,6 +110,7 @@ def _commit_in_a_loop(db: Path, seconds: float, hold: float) -> subprocess.Popen
         "    c.execute(\"UPDATE rooms SET last_activity=last_activity WHERE name='room'\")\n"
         f"    time.sleep({hold})\n"
         "    c.commit()\n"
+        f"    time.sleep({rest})\n"
     )
     process = subprocess.Popen(
         [sys.executable, "-c", script, str(db)], stdout=subprocess.PIPE, text=True
